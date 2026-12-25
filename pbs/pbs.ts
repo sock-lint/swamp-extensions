@@ -5,7 +5,7 @@
  *
  *   - `check` — list `vm/` and `ct/` groups in a PBS datastore, pick the
  *     newest snapshot per guest, and classify each as `fresh` (within
- *     `freshHours`, default 36), `stale`, or `missing`. Emits `summary`
+ *     `freshHours`, default 28), `stale`, or `missing`. Emits `summary`
  *     (counts per bucket) and `status` (per-guest details).
  *
  * Auth is a PBS API token (`PBSAPIToken=user@realm!name:secret`). Self-signed
@@ -15,8 +15,6 @@
 import { z } from "npm:zod@4";
 
 // Swamp wires args/context at runtime; the model loader doesn't expose types.
-// deno-lint-ignore no-explicit-any
-type ExecuteArgs = any;
 interface ExecuteContext {
   // deno-lint-ignore no-explicit-any
   globalArgs: any;
@@ -35,20 +33,41 @@ const GlobalArgsSchema = z.object({
   pbsTokenId: z.string().describe("PBS API token id, e.g. swamp@pbs!digest"),
   pbsTokenSecret: z.string().describe("PBS API token secret (UUID)"),
   datastore: z.string().describe("PBS datastore name, e.g. synology-backups"),
-  pveBaseUrl: z.string().describe(
-    "PVE base URL for guest enumeration, e.g. https://192.168.4.31:8006",
+  pveBaseUrl: z.string().optional().describe(
+    "Legacy PVE base URL for guest enumeration when no cluster inventory is supplied",
   ),
-  pveTicket: z.string().describe(
-    "PVE auth ticket (wire via CEL from proxmox-1.node)",
+  pveTicket: z.string().optional().describe(
+    "Legacy PVE auth ticket when no cluster inventory is supplied",
   ),
-  pveCsrfToken: z.string().describe(
-    "PVE CSRF prevention token (wire via CEL from proxmox-1.node)",
+  pveCsrfToken: z.string().optional().describe(
+    "Legacy PVE CSRF token when no cluster inventory is supplied",
   ),
   freshHours: z.number().default(28).describe(
     "Backups older than this are flagged stale",
   ),
   skipTlsVerify: z.boolean().default(true).describe(
     "curl -k for self-signed PBS/PVE certs",
+  ),
+});
+
+const ClusterInventorySchema = z.object({
+  summaries: z.array(z.object({
+    qemuCount: z.number().int().nonnegative(),
+    lxcCount: z.number().int().nonnegative(),
+    timestamp: z.iso.datetime(),
+  })).length(1),
+  guests: z.array(z.object({
+    kind: z.enum(["qemu", "lxc"]),
+    vmid: z.number().int().positive(),
+    name: z.string(),
+    status: z.string(),
+    timestamp: z.iso.datetime(),
+  })).min(1),
+});
+
+const CheckArgsSchema = z.object({
+  clusterInventory: ClusterInventorySchema.optional().describe(
+    "Exactly one inventory summary and all guest resources from the same cluster sync",
   ),
 });
 
@@ -176,17 +195,37 @@ interface PveResource {
   status?: string;
 }
 
+function guestsFromInventory(
+  inventory: z.infer<typeof ClusterInventorySchema>,
+): PveResource[] {
+  const [summary] = inventory.summaries;
+  const seen = new Set<number>();
+  let qemuCount = 0;
+  const guests = inventory.guests.map(
+    ({ kind, vmid, name, status, timestamp }) => {
+      if (timestamp !== summary.timestamp || seen.has(vmid)) {
+        throw new Error(
+          "PBS check requires one consistent cluster inventory snapshot",
+        );
+      }
+      seen.add(vmid);
+      if (kind === "qemu") qemuCount++;
+      return { type: kind, vmid, name, status };
+    },
+  );
+  if (
+    qemuCount !== summary.qemuCount ||
+    guests.length - qemuCount !== summary.lxcCount
+  ) {
+    throw new Error("PBS check guest inventory is incomplete");
+  }
+  return guests;
+}
+
 /** Swamp model definition for `@lint/pbs`. */
-export const model: {
-  type: string;
-  version: string;
-  reports: string[];
-  resources: Record<string, unknown>;
-  globalArguments: unknown;
-  methods: Record<string, unknown>;
-} = {
+export const model = {
   type: "@lint/pbs",
-  version: "2026.05.21.1",
+  version: "2026.11.09.1",
   reports: [] as string[],
   globalArguments: GlobalArgsSchema,
   resources: {
@@ -207,8 +246,11 @@ export const model: {
     check: {
       description:
         "Classify each cluster guest as fresh/stale/missing against PBS groups; report datastore usage and orphans",
-      arguments: z.object({}),
-      execute: async (_args: ExecuteArgs, context: ExecuteContext) => {
+      arguments: CheckArgsSchema,
+      execute: async (
+        args: z.infer<typeof CheckArgsSchema>,
+        context: ExecuteContext,
+      ) => {
         const {
           pbsBaseUrl,
           pbsTokenId,
@@ -223,6 +265,27 @@ export const model: {
 
         const ranAt = new Date().toISOString();
         const nowSec = Math.floor(Date.now() / 1000);
+
+        let guests: PveResource[];
+        if (args.clusterInventory) {
+          guests = guestsFromInventory(args.clusterInventory);
+        } else {
+          if (!pveBaseUrl || !pveTicket || !pveCsrfToken) {
+            throw new Error(
+              "PBS check requires cluster inventory or legacy PVE credentials",
+            );
+          }
+          const resources = (await pveGet(
+            pveBaseUrl,
+            pveTicket,
+            pveCsrfToken,
+            "/api2/json/cluster/resources",
+            skipTlsVerify,
+          )) as PveResource[];
+          guests = resources.filter((r) =>
+            (r.type === "qemu" || r.type === "lxc") && r.vmid != null
+          );
+        }
 
         const groups = (await pbsGet(
           pbsBaseUrl,
@@ -239,18 +302,6 @@ export const model: {
           `/api2/json/admin/datastore/${encodeURIComponent(datastore)}/status`,
           skipTlsVerify,
         )) as PbsDsStatus;
-
-        const resources = (await pveGet(
-          pveBaseUrl,
-          pveTicket,
-          pveCsrfToken,
-          `/api2/json/cluster/resources`,
-          skipTlsVerify,
-        )) as PveResource[];
-
-        const guests = resources.filter((r) =>
-          (r.type === "qemu" || r.type === "lxc") && r.vmid != null
-        );
 
         const groupByVmid = new Map<string, PbsGroup>();
         for (const g of groups) groupByVmid.set(String(g["backup-id"]), g);

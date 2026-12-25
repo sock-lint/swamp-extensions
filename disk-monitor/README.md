@@ -5,12 +5,17 @@ every mount against per-mount warning/critical thresholds. Designed for the
 typical homelab NAS / pool monitoring case — surfaces "you're at 92% on
 /volume2" before things break.
 
-Single method:
+Two methods, one per transport:
 
 - **`check`** — `ssh user@host df -P`, parse the output, classify each
   filesystem as `ok`, `warn`, or `crit` based on its current usage and
   configured thresholds. Emits `disk_usage` (per-mount details + booleans for
   `anyWarning`/`anyCritical`).
+- **`checkDsm`** — the same snapshot over the Synology DSM web API, for
+  boxes where SSH is disabled. Also reports storage-pool health in an
+  optional `pools` field (`status`, rebuild/reshape `percentDone`,
+  `remainingSeconds`) — useful for catching a degraded array or watching an
+  expansion finish.
 
 ## Install
 
@@ -44,6 +49,19 @@ swamp data get disk_usage --json | jq '.anyCritical, .mounts[] | select(.bucket 
 
 Combine with `@lint/discord-notifier` (which has a `diskUsage` optional
 global arg) for weekly Discord embeds that show red/yellow/green per mount.
+
+## DSM API variant (SSH disabled)
+
+```bash
+swamp model create @lint/disk-monitor synology-api \
+  --global-arg sshHost=192.0.2.53 \
+  --global-arg sshUser=admin \
+  --global-arg 'dsmPassword=${{ vault.get(synology, PASSWORD) }}'
+swamp model method run synology-api checkDsm
+```
+
+`dsmPort` defaults to 5001 (HTTPS) and `skipTlsVerify` to `true` for the
+usual self-signed DSM cert. Omit `paths` to report every volume DSM knows.
 
 ## Auth
 

@@ -1,10 +1,26 @@
 /**
  * `@lint/tautulli` — swamp model wrapper.
  *
- * TODO: hand-edit this header with method summary, auth model, and links.
+ * Three methods snapshot watch-history from a Tautulli instance — the
+ * `play_count` + `last_played` signal that turns "what's in my library?" into
+ * "what have I actually watched?":
+ *
+ *   - `sync`            — per-movie play counts and last-played timestamps for
+ *                         movie sections; writes `history` + `summary`.
+ *   - `syncShows`       — per-series aggregated play counts for show sections;
+ *                         writes `show_history`.
+ *   - `syncUserHistory` — one user's per-title play counts, with episodes folded
+ *                         into their series; writes `user_history`.
+ *
+ * `sync` and `syncShows` auto-detect sections by `section_type=movie`/`show`
+ * unless `movieSectionIds` / `showSectionIds` is set, and paginate the Tautulli
+ * `get_library_media_info` call in batches of 1000.
+ *
+ * Auth: Tautulli `apikey` query parameter (Settings → Web Interface → API).
+ * Transport: curl via Deno.Command so any failing call can be replayed as a
+ * one-liner with the same baseUrl + apiKey.
  */
 import { z } from "npm:zod@4";
-
 
 // Swamp wires args/context at runtime; the model loader doesn't expose types.
 // deno-lint-ignore no-explicit-any
@@ -21,12 +37,20 @@ interface ExecuteContext {
   ): Promise<any>;
 }
 const GlobalArgsSchema = z.object({
-  baseUrl: z.string().describe("Tautulli base URL, e.g. http://192.168.4.50:8181"),
-  apiKey: z.string().describe("Tautulli API key (Settings → Web Interface → API)"),
+  baseUrl: z.string().describe(
+    "Tautulli base URL, e.g. http://192.168.4.50:8181",
+  ),
+  apiKey: z.string().describe(
+    "Tautulli API key (Settings → Web Interface → API)",
+  ),
   movieSectionIds: z.array(z.number()).optional()
-    .describe("Plex section IDs to include (movies only). Omit to auto-detect all section_type=movie."),
+    .describe(
+      "Plex section IDs to include (movies only). Omit to auto-detect all section_type=movie.",
+    ),
   showSectionIds: z.array(z.number()).optional()
-    .describe("Plex section IDs to include (shows only). Omit to auto-detect all section_type=show."),
+    .describe(
+      "Plex section IDs to include (shows only). Omit to auto-detect all section_type=show.",
+    ),
 });
 
 const MovieStatSchema = z.object({
@@ -44,7 +68,9 @@ const ShowStatSchema = z.object({
   ratingKey: z.string(),
   title: z.string(),
   year: z.number().optional(),
-  playCount: z.number().describe("Aggregated play count across all episodes of the series"),
+  playCount: z.number().describe(
+    "Aggregated play count across all episodes of the series",
+  ),
   lastPlayedUnix: z.number().optional(),
 });
 
@@ -62,6 +88,32 @@ const ShowHistorySchema = z.object({
   withZeroPlays: z.number(),
   shows: z.array(ShowStatSchema),
   fetchedAt: z.iso.datetime(),
+});
+
+const WatchedItemSchema = z.object({
+  ratingKey: z.string().describe(
+    "Plex ratingKey. For movies this is the movie's key; for episodes it is " +
+      "the grandparent (series) ratingKey, so a whole series collapses to one row.",
+  ),
+  kind: z.enum(["movie", "show"]),
+  plays: z.number().describe("How many times this user played this title"),
+  title: z.string(),
+});
+
+const UserHistorySchema = z.object({
+  userId: z.number(),
+  friendlyName: z.string().optional(),
+  fetchedAt: z.iso.datetime(),
+  totalRecords: z.number().describe("Raw history rows returned by Tautulli"),
+  watched: z.array(WatchedItemSchema).describe(
+    "De-duplicated per-title play counts — the exclusion set + genre-profile " +
+      "source for a recommender",
+  ),
+  topRewatched: z.array(z.object({
+    title: z.string(),
+    kind: z.enum(["movie", "show"]),
+    plays: z.number(),
+  })).describe("Titles played at least rewatchThreshold times (the 'loop')"),
 });
 
 const SummarySchema = z.object({
@@ -82,12 +134,16 @@ async function tautulliCall(
   apiKey: string,
   cmd: string,
   extra: Record<string, string> = {},
-// deno-lint-ignore no-explicit-any
+  // deno-lint-ignore no-explicit-any
 ): Promise<any> {
   const params = new URLSearchParams({ apikey: apiKey, cmd, ...extra });
   const url = `${baseUrl.replace(/\/$/, "")}/api/v2?${params.toString()}`;
   const args = ["-sS", "-w", "\n__HTTP_STATUS__:%{http_code}", url];
-  const command = new Deno.Command("curl", { args, stdout: "piped", stderr: "piped" });
+  const command = new Deno.Command("curl", {
+    args,
+    stdout: "piped",
+    stderr: "piped",
+  });
   const { code, stdout, stderr } = await command.output();
   if (code !== 0) {
     throw new Error(`curl exit ${code}: ${new TextDecoder().decode(stderr)}`);
@@ -101,7 +157,11 @@ async function tautulliCall(
   }
   const parsed = JSON.parse(body);
   if (parsed.response?.result !== "success") {
-    throw new Error(`Tautulli ${cmd} reported failure: ${JSON.stringify(parsed.response).slice(0, 400)}`);
+    throw new Error(
+      `Tautulli ${cmd} reported failure: ${
+        JSON.stringify(parsed.response).slice(0, 400)
+      }`,
+    );
   }
   return parsed.response.data;
 }
@@ -116,18 +176,20 @@ export const model: {
   methods: Record<string, unknown>;
 } = {
   type: "@lint/tautulli",
-  version: "2026.05.21.1",
+  version: "2026.07.01.1",
   reports: [] as string[],
   globalArguments: GlobalArgsSchema,
   resources: {
     "history": {
-      description: "Per-movie watch history (play_count, last_played) for selected sections",
+      description:
+        "Per-movie watch history (play_count, last_played) for selected sections",
       schema: HistorySchema,
       lifetime: "infinite" as const,
       garbageCollection: 5,
     },
     "show_history": {
-      description: "Per-series aggregated watch history for selected show sections",
+      description:
+        "Per-series aggregated watch history for selected show sections",
       schema: ShowHistorySchema,
       lifetime: "infinite" as const,
       garbageCollection: 5,
@@ -138,10 +200,19 @@ export const model: {
       lifetime: "infinite" as const,
       garbageCollection: 5,
     },
+    "user_history": {
+      description:
+        "Per-user watch history: de-duplicated per-title play counts (exclusion " +
+        "set + genre-profile source) plus the user's most-rewatched titles",
+      schema: UserHistorySchema,
+      lifetime: "infinite" as const,
+      garbageCollection: 5,
+    },
   },
   methods: {
     sync: {
-      description: "Fetch per-movie play_count + last_played from Tautulli for movie sections",
+      description:
+        "Fetch per-movie play_count + last_played from Tautulli for movie sections",
       arguments: z.object({}),
       execute: async (_args: ExecuteArgs, context: ExecuteContext) => {
         const { baseUrl, apiKey, movieSectionIds } = context.globalArgs;
@@ -159,7 +230,9 @@ export const model: {
         const wanted: number[] = (movieSectionIds && movieSectionIds.length > 0)
           ? movieSectionIds
           : allMovieSections.map((s) => s.sectionId);
-        const sectionsUsed = allMovieSections.filter((s) => wanted.includes(s.sectionId));
+        const sectionsUsed = allMovieSections.filter((s) =>
+          wanted.includes(s.sectionId)
+        );
 
         const movies: z.infer<typeof MovieStatSchema>[] = [];
         for (const sec of sectionsUsed) {
@@ -167,13 +240,18 @@ export const model: {
           const batchSize = 1000;
           let start = 0;
           while (true) {
-            const data = await tautulliCall(baseUrl, apiKey, "get_library_media_info", {
-              section_id: String(sec.sectionId),
-              length: String(batchSize),
-              start: String(start),
-              order_column: "title",
-              order_dir: "asc",
-            });
+            const data = await tautulliCall(
+              baseUrl,
+              apiKey,
+              "get_library_media_info",
+              {
+                section_id: String(sec.sectionId),
+                length: String(batchSize),
+                start: String(start),
+                order_column: "title",
+                order_dir: "asc",
+              },
+            );
             // deno-lint-ignore no-explicit-any
             const rows: any[] = data.data ?? [];
             for (const r of rows) {
@@ -183,7 +261,9 @@ export const model: {
                 title: r.title,
                 year: r.year ? Number(r.year) : undefined,
                 playCount: Number(r.play_count ?? 0),
-                lastPlayedUnix: r.last_played ? Number(r.last_played) : undefined,
+                lastPlayedUnix: r.last_played
+                  ? Number(r.last_played)
+                  : undefined,
                 fileSize: r.file_size ? Number(r.file_size) : undefined,
               });
             }
@@ -218,7 +298,8 @@ export const model: {
       },
     },
     syncShows: {
-      description: "Fetch per-series play counts from Tautulli for show sections",
+      description:
+        "Fetch per-series play counts from Tautulli for show sections",
       arguments: z.object({}),
       execute: async (_args: ExecuteArgs, context: ExecuteContext) => {
         const { baseUrl, apiKey, showSectionIds } = context.globalArgs;
@@ -236,20 +317,27 @@ export const model: {
         const wanted: number[] = (showSectionIds && showSectionIds.length > 0)
           ? showSectionIds
           : allShowSections.map((s) => s.sectionId);
-        const sectionsUsed = allShowSections.filter((s) => wanted.includes(s.sectionId));
+        const sectionsUsed = allShowSections.filter((s) =>
+          wanted.includes(s.sectionId)
+        );
 
         const shows: z.infer<typeof ShowStatSchema>[] = [];
         for (const sec of sectionsUsed) {
           const batchSize = 1000;
           let start = 0;
           while (true) {
-            const data = await tautulliCall(baseUrl, apiKey, "get_library_media_info", {
-              section_id: String(sec.sectionId),
-              length: String(batchSize),
-              start: String(start),
-              order_column: "title",
-              order_dir: "asc",
-            });
+            const data = await tautulliCall(
+              baseUrl,
+              apiKey,
+              "get_library_media_info",
+              {
+                section_id: String(sec.sectionId),
+                length: String(batchSize),
+                start: String(start),
+                order_column: "title",
+                order_dir: "asc",
+              },
+            );
             // deno-lint-ignore no-explicit-any
             const rows: any[] = data.data ?? [];
             for (const r of rows) {
@@ -259,7 +347,9 @@ export const model: {
                 title: r.title,
                 year: r.year ? Number(r.year) : undefined,
                 playCount: Number(r.play_count ?? 0),
-                lastPlayedUnix: r.last_played ? Number(r.last_played) : undefined,
+                lastPlayedUnix: r.last_played
+                  ? Number(r.last_played)
+                  : undefined,
               });
             }
             if (rows.length < batchSize) break;
@@ -276,7 +366,117 @@ export const model: {
           fetchedAt,
         };
 
-        const handle = await context.writeResource("show_history", "show_history", history);
+        const handle = await context.writeResource(
+          "show_history",
+          "show_history",
+          history,
+        );
+        return { dataHandles: [handle] };
+      },
+    },
+    syncUserHistory: {
+      description:
+        "Fetch one Plex user's watch history (get_history filtered by user_id) " +
+        "and collapse it to per-title play counts. Movies key on their own " +
+        "ratingKey; episodes collapse to their series (grandparent) ratingKey. " +
+        "Emits a user_history resource for downstream recommenders.",
+      arguments: z.object({
+        userId: z.coerce.number().describe(
+          "Tautulli/Plex user_id to pull history for (see get_users).",
+        ),
+        friendlyName: z.string().optional().describe(
+          "Human label for the user, stored on the resource for readability.",
+        ),
+        historyLength: z.coerce.number().default(2000).describe(
+          "Max history rows to request from Tautulli.",
+        ),
+        rewatchThreshold: z.coerce.number().default(4).describe(
+          "A title played at least this many times is reported as a 'rewatch loop' entry.",
+        ),
+      }),
+      execute: async (args: ExecuteArgs, context: ExecuteContext) => {
+        const { baseUrl, apiKey } = context.globalArgs;
+        const {
+          userId,
+          friendlyName,
+          historyLength,
+          rewatchThreshold,
+        } = args as {
+          userId: number;
+          friendlyName?: string;
+          historyLength: number;
+          rewatchThreshold: number;
+        };
+        const fetchedAt = new Date().toISOString();
+
+        const data = await tautulliCall(baseUrl, apiKey, "get_history", {
+          user_id: String(userId),
+          length: String(historyLength),
+          order_column: "date",
+          order_dir: "desc",
+        });
+        // deno-lint-ignore no-explicit-any
+        const rows: any[] = data.data ?? [];
+
+        // Collapse rows to one entry per title. Episodes fold into their series
+        // via grandparent_rating_key so a binged show counts as a single title.
+        const agg = new Map<
+          string,
+          {
+            ratingKey: string;
+            kind: "movie" | "show";
+            plays: number;
+            title: string;
+          }
+        >();
+        for (const r of rows) {
+          const mt = r.media_type;
+          let ratingKey: string | undefined;
+          let kind: "movie" | "show";
+          let title: string;
+          if (mt === "movie") {
+            ratingKey = r.rating_key ? String(r.rating_key) : undefined;
+            kind = "movie";
+            title = r.full_title ?? r.title ?? "";
+          } else if (mt === "episode") {
+            ratingKey = r.grandparent_rating_key
+              ? String(r.grandparent_rating_key)
+              : undefined;
+            kind = "show";
+            title = r.grandparent_title ?? r.full_title ?? "";
+          } else {
+            continue; // ignore tracks/clips/etc.
+          }
+          if (!ratingKey) continue;
+          const existing = agg.get(ratingKey);
+          if (existing) {
+            existing.plays += 1;
+          } else {
+            agg.set(ratingKey, { ratingKey, kind, plays: 1, title });
+          }
+        }
+
+        const watched = Array.from(agg.values()).sort((a, b) =>
+          b.plays - a.plays
+        );
+        const topRewatched = watched
+          .filter((w) => w.plays >= rewatchThreshold)
+          .map((w) => ({ title: w.title, kind: w.kind, plays: w.plays }));
+
+        const userHistory = {
+          userId,
+          friendlyName,
+          fetchedAt,
+          totalRecords: rows.length,
+          watched,
+          topRewatched,
+        };
+
+        const handle = await context.writeResource(
+          "user_history",
+          "user_history",
+          userHistory,
+        );
         return { dataHandles: [handle] };
       },
     },

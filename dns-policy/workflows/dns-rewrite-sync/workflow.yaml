@@ -1,3 +1,4 @@
+id: 52605b85-75f9-443e-a17a-24ad32aa3a72
 name: '@lint/dns-rewrite-sync'
 description: |
   Example DNS reconcile pipeline that wires @lint/dns-policy together with

@@ -85,7 +85,7 @@ const GlobalArgsSchema = z.object({
   ),
   // Optional disk usage snapshot
   diskUsage: z.any().optional().describe(
-    "disk-monitor disk_usage via CEL (optional)",
+    "disk-monitor disk_usage via CEL — one snapshot or an array of them for multiple hosts (optional)",
   ),
   // Optional image-updates inventory
   imageUpdates: z.any().optional().describe(
@@ -98,6 +98,13 @@ const GlobalArgsSchema = z.object({
   // Optional PBS backup status
   pbsSummary: z.any().optional().describe("pbs summary via CEL (optional)"),
   pbsStatus: z.any().optional().describe("pbs status via CEL (optional)"),
+  // Optional TLS cert health
+  certHealthNpmSummary: z.any().optional().describe(
+    "cert-health npm_summary via CEL (optional)",
+  ),
+  certHealthProbeSummary: z.any().optional().describe(
+    "cert-health probe_summary via CEL (optional)",
+  ),
 });
 
 const NotificationLogSchema = z.object({
@@ -197,7 +204,7 @@ export const model: {
   methods: Record<string, unknown>;
 } = {
   type: "@lint/discord-notifier",
-  version: "2026.05.21.1",
+  version: "2026.08.09.1",
   reports: [] as string[],
   globalArguments: GlobalArgsSchema,
   resources: {
@@ -434,9 +441,96 @@ export const model: {
           });
         }
 
-        // Disk usage embed (only if data wired)
-        const diskUsage = context.globalArgs.diskUsage;
-        if (diskUsage && Array.isArray(diskUsage.volumes)) {
+        // TLS cert health embed (only if either summary wired)
+        const npmCerts = context.globalArgs.certHealthNpmSummary;
+        const probes = context.globalArgs.certHealthProbeSummary;
+        if (npmCerts || probes) {
+          const lines: string[] = [];
+
+          // Aggregate worst-case across both sources for the header
+          const totalCritical = (npmCerts?.criticalCount ?? 0) +
+            (probes?.criticalCount ?? 0);
+          const totalExpired = (npmCerts?.expiredCount ?? 0) +
+            (probes?.expiredCount ?? 0);
+          const totalWarn = (npmCerts?.warnCount ?? 0) +
+            (probes?.warnCount ?? 0);
+          const totalError = probes?.errorCount ?? 0;
+
+          if (npmCerts) {
+            lines.push(
+              `**NPM-managed** — ${npmCerts.totalCount} certs · ` +
+                `${npmCerts.okCount} ok · ${npmCerts.warnCount} warn · ` +
+                `${npmCerts.criticalCount} critical · ${npmCerts.expiredCount} expired`,
+            );
+            const worst = (npmCerts.worstExpiring ?? []).slice(0, 5);
+            // deno-lint-ignore no-explicit-any
+            for (const c of worst as any[]) {
+              const days = c.daysRemaining == null
+                ? "?"
+                : `${c.daysRemaining}d`;
+              const icon = c.status === "critical" || c.status === "expired"
+                ? "🔴"
+                : c.status === "warn"
+                ? "🟠"
+                : "🟢";
+              const doms = Array.isArray(c.domainNames)
+                ? c.domainNames.slice(0, 3).join(", ")
+                : c.niceName;
+              lines.push(`${icon} \`${doms}\` — ${days}`);
+            }
+          }
+
+          if (probes) {
+            if (lines.length) lines.push("");
+            lines.push(
+              `**Public probes** — ${probes.totalCount} hosts · ` +
+                `${probes.okCount} ok · ${probes.warnCount} warn · ` +
+                `${probes.criticalCount} critical · ${probes.expiredCount} expired · ` +
+                `${probes.errorCount} error`,
+            );
+            const worst = (probes.worstExpiring ?? []).slice(0, 5);
+            // deno-lint-ignore no-explicit-any
+            for (const r of worst as any[]) {
+              const days = r.daysRemaining == null
+                ? "?"
+                : `${r.daysRemaining}d`;
+              const icon = r.status === "critical" || r.status === "expired"
+                ? "🔴"
+                : r.status === "warn"
+                ? "🟠"
+                : "🟢";
+              lines.push(`${icon} \`${r.host}\` — ${days}`);
+            }
+          }
+
+          const headerEmoji = totalExpired + totalCritical > 0
+            ? "🚨"
+            : totalWarn > 0
+            ? "⚠️"
+            : "🔒";
+          const color = totalExpired + totalCritical > 0
+            ? 0xe74c3c
+            : totalWarn > 0
+            ? 0xe67e22
+            : totalError > 0
+            ? 0x3498db
+            : 0x2ecc71;
+
+          embeds.push({
+            title: `${headerEmoji} TLS Cert Health`,
+            description: lines.join("\n"),
+            color,
+          });
+        }
+
+        // Disk usage embeds (only if data wired). Accepts one disk_usage
+        // snapshot or an array of them — one embed per monitored host.
+        const rawDiskUsage = context.globalArgs.diskUsage;
+        const diskSnapshots = Array.isArray(rawDiskUsage)
+          ? rawDiskUsage
+          : (rawDiskUsage ? [rawDiskUsage] : []);
+        for (const diskUsage of diskSnapshots) {
+          if (!diskUsage || !Array.isArray(diskUsage.volumes)) continue;
           const lines: string[] = [];
           for (const v of diskUsage.volumes) {
             const icon = v.status === "critical"
@@ -449,15 +543,28 @@ export const model: {
               `${icon} **${v.path}** — ${usedTb} / ${totalTb} TiB (${v.usePercent}%) · ${freeTb} TiB free`,
             );
           }
+          // Pool health (checkDsm only). A reshape/expansion is routine and
+          // shows as info; anything else non-normal escalates the embed.
+          let poolTrouble = false;
+          for (const p of diskUsage.pools ?? []) {
+            if (p.status === "normal") continue;
+            poolTrouble = poolTrouble ||
+              !String(p.status).includes("optimiz");
+            const pct = p.percentDone != null ? ` ${p.percentDone}%` : "";
+            const eta = p.remainingSeconds
+              ? ` · ~${Math.round(p.remainingSeconds / 3600)}h left`
+              : "";
+            lines.push(`🔧 pool **${p.id}**: ${p.status}${pct}${eta}`);
+          }
           const headerEmoji = diskUsage.anyCritical
             ? "🚨"
-            : (diskUsage.anyWarning ? "⚠️" : "💾");
+            : ((diskUsage.anyWarning || poolTrouble) ? "⚠️" : "💾");
           embeds.push({
             title: `${headerEmoji} Disk Usage (${diskUsage.host})`,
             description: lines.join("\n"),
             color: diskUsage.anyCritical
               ? 0xe74c3c
-              : (diskUsage.anyWarning ? 0xf39c12 : 0x3498db),
+              : ((diskUsage.anyWarning || poolTrouble) ? 0xf39c12 : 0x3498db),
           });
         }
 
@@ -542,8 +649,6 @@ export const model: {
           color: 0x95a5a6,
         });
 
-        const payload = { username, embeds };
-
         // Write each non-empty list to a temp CSV file and attach as multipart upload.
         const today = new Date().toISOString().slice(0, 10);
         const tmpDir = await Deno.makeTempDir({ prefix: "discord-curator-" });
@@ -615,39 +720,62 @@ export const model: {
 
           // POST multipart via curl. Write payload to a temp file so any `;` or `=` in
           // the JSON body doesn't collide with curl's -F directive parsing.
-          const payloadPath = `${tmpDir}/payload.json`;
-          await Deno.writeTextFile(payloadPath, JSON.stringify(payload));
-          const args = [
-            "-sS",
-            "-X",
-            "POST",
-            "-F",
-            `payload_json=<${payloadPath}`,
-          ];
-          attachments.forEach((a, i) => {
-            args.push("-F", `files[${i}]=@${a.path}`);
-          });
-          args.push("-w", "\n__HTTP_STATUS__:%{http_code}", webhookUrl);
-
-          const cmd = new Deno.Command("curl", {
-            args,
-            stdout: "piped",
-            stderr: "piped",
-          });
-          const { code, stdout, stderr } = await cmd.output();
-          if (code !== 0) {
-            throw new Error(
-              `curl exit ${code}: ${new TextDecoder().decode(stderr)}`,
-            );
+          // Discord caps a message at 10 embeds, so send in batches; the CSV
+          // attachments ride with the first batch.
+          const batches: (typeof embeds)[] = [];
+          for (let i = 0; i < embeds.length; i += 10) {
+            batches.push(embeds.slice(i, i + 10));
           }
-          const raw = new TextDecoder().decode(stdout);
-          const m = raw.match(/\n__HTTP_STATUS__:(\d+)$/);
-          const status = m ? parseInt(m[1], 10) : 0;
-          const ok = status >= 200 && status < 300;
+          if (batches.length === 0) batches.push([]);
+
+          let failStatus = 0;
+          let failBody = "";
+          let lastStatus = 0;
+          for (let bi = 0; bi < batches.length; bi++) {
+            const payloadPath = `${tmpDir}/payload-${bi}.json`;
+            await Deno.writeTextFile(
+              payloadPath,
+              JSON.stringify({ username, embeds: batches[bi] }),
+            );
+            const args = [
+              "-sS",
+              "-X",
+              "POST",
+              "-F",
+              `payload_json=<${payloadPath}`,
+            ];
+            if (bi === 0) {
+              attachments.forEach((a, i) => {
+                args.push("-F", `files[${i}]=@${a.path}`);
+              });
+            }
+            args.push("-w", "\n__HTTP_STATUS__:%{http_code}", webhookUrl);
+
+            const cmd = new Deno.Command("curl", {
+              args,
+              stdout: "piped",
+              stderr: "piped",
+            });
+            const { code, stdout, stderr } = await cmd.output();
+            if (code !== 0) {
+              throw new Error(
+                `curl exit ${code}: ${new TextDecoder().decode(stderr)}`,
+              );
+            }
+            const raw = new TextDecoder().decode(stdout);
+            const m = raw.match(/\n__HTTP_STATUS__:(\d+)$/);
+            const status = m ? parseInt(m[1], 10) : 0;
+            lastStatus = status;
+            if ((status < 200 || status >= 300) && !failStatus) {
+              failStatus = status;
+              failBody = (m ? raw.slice(0, m.index) : raw).slice(0, 400);
+            }
+          }
+          const ok = !failStatus;
 
           const log = {
             sentAt: new Date().toISOString(),
-            httpStatus: status,
+            httpStatus: failStatus || lastStatus,
             ok,
             embedCount: embeds.length,
             attachmentCount: attachments.length,
@@ -663,9 +791,8 @@ export const model: {
             log,
           );
           if (!ok) {
-            const body = m ? raw.slice(0, m.index) : raw;
             throw new Error(
-              `Discord webhook returned HTTP ${status}: ${body.slice(0, 400)}`,
+              `Discord webhook returned HTTP ${failStatus}: ${failBody}`,
             );
           }
           return { dataHandles: [handle] };

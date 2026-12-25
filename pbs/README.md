@@ -6,10 +6,9 @@ API. Classifies every guest in a PBS datastore as **fresh**, **stale**, or
 
 Single method:
 
-- **`check`** — list snapshots in `/api2/json/admin/datastore/<store>/snapshots`
-  for both `vm` (QEMU) and `ct` (LXC) backup groups, pick the newest snapshot
-  per guest, and tag each guest as:
-  - `fresh` — newest snapshot is within `freshHours` (default 36)
+- **`check`** — read the newest snapshot per backup group from
+  `/api2/json/admin/datastore/<store>/groups` and classify each guest:
+  - `fresh` — newest snapshot is within `freshHours` (default 28)
   - `stale` — older than that
   - `missing` — no snapshot found at all
 
@@ -25,39 +24,41 @@ swamp extension pull @lint/pbs
 
 ```bash
 swamp model create @lint/pbs backup \
-  --global-arg baseUrl=https://192.168.4.40:8007 \
-  --global-arg "token={{ vault('pbs', 'token') }}" \
-  --global-arg datastore=synology-backups \
-  --global-arg expectedGuests='[100,101,102,103,200,201]' \
-  --global-arg freshHours=36 \
-  --global-arg instanceLabel=homelab
+  --global-arg pbsBaseUrl=https://192.168.4.40:8007 \
+  --global-arg 'pbsTokenId=${{ vault.get(pbs, token_id) }}' \
+  --global-arg 'pbsTokenSecret=${{ vault.get(pbs, token_secret) }}' \
+  --global-arg datastore=synology-backups
 ```
 
-`token` is the full `PBSAPIToken=user@realm!token-name:value` string from the
-PBS admin UI. `expectedGuests` is a JSON array of VMIDs you expect to see —
-guests absent from this list are reported but not counted toward
-`missing`.
+`pbsTokenId` is the `user@realm!token-name` identifier and `pbsTokenSecret`
+is its secret value. Keep both in the vault.
 
 ## Run the check
 
 ```bash
-swamp model method run backup check
-swamp data get summary --json | jq '.fresh, .stale, .missing'
+swamp model method run backup check --stdin < check-input.json
+swamp data get backup summary --json | jq '.content | {freshCount, staleCount, missingCount}'
 ```
 
-If any guest is in `stale` or `missing`, your backup pipeline is silently
-broken — wire this method's output into a Discord or PagerDuty notifier.
+`check-input.json` takes a `clusterInventory` object with one entry in
+`summaries` (`qemuCount`, `lxcCount`, `timestamp`) and the matching `guests`
+(`kind`, `vmid`, `name`, `status`, `timestamp`). In a workflow, scope both
+queries to the inventory step and current workflow run. Counts and timestamps
+must agree, and guest VMIDs must be unique.
+
+Existing callers with `pveBaseUrl`, `pveTicket`, and `pveCsrfToken` can still
+run `check` without an inventory input.
 
 ## Resources
 
 | Resource  | Lifetime | Description                                                |
 | --------- | -------- | ---------------------------------------------------------- |
-| `summary` | infinite | Counts per bucket + total snapshot count.                  |
-| `status`  | infinite | Per-guest `{vmid, type, ageHours, bucket, snapshotTime}`.  |
+| `summary` | infinite | Guest counts by classification and datastore usage.        |
+| `status`  | infinite | Per-guest classification and orphaned backup groups.        |
 
 ## Compatibility
 
-Tested against PBS 3.x. Uses the `/api2/json/admin/datastore/*/snapshots`
+Tested against PBS 3.x. Uses the `/api2/json/admin/datastore/*/groups`
 surface. Transport is `curl` via `Deno.Command` with `-k` (PBS often runs
 with a self-signed cert in homelabs). If your PBS is fronted by a real cert,
 that's harmless; if not, the model would otherwise refuse to connect.

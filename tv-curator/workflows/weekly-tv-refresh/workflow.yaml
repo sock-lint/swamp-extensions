@@ -1,4 +1,5 @@
-name: '@lint/weekly-tv-refresh'
+id: 257a2031-686b-4dbf-81ee-1660c33c1129
+name: "@lint/weekly-tv-refresh"
 description: |
   Weekly TV-library keep/drop pipeline:
     sync (sonarr + seerr + tautulli) → tv-curator.score → tv-cleaner.applyDrops (dry-run)
@@ -77,7 +78,7 @@ jobs:
           type: succeeded
     steps:
       - name: tv-cleaner-apply
-        description: Run the cleaner. Flip `apply: true` after a bake period to actually delete cooled candidates.
+        description: "Run the cleaner. Flip `apply: true` after a bake period to actually delete cooled candidates."
         task:
           type: model_method
           modelIdOrName: tv-cleaner

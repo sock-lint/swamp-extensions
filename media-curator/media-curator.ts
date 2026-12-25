@@ -173,7 +173,7 @@ const ThresholdsSchema = z.object({
     .describe(
       "Applied when movieFile audio tracks contain none of the preferred languages. Set to a number; strong reviews (+20) will counterbalance.",
     ),
-}).default({});
+}).prefault({});
 
 const GlobalArgsSchema = z.object({
   radarrDefault: z.any().describe(
@@ -334,13 +334,25 @@ export const model: {
   type: string;
   version: string;
   reports: string[];
+  upgrades: Array<{
+    toVersion: string;
+    description: string;
+    upgradeAttributes: (
+      attributes: Record<string, unknown>,
+    ) => Record<string, unknown>;
+  }>;
   resources: Record<string, unknown>;
   globalArguments: unknown;
   methods: Record<string, unknown>;
 } = {
   type: "@lint/media-curator",
-  version: "2026.05.22.1",
-  reports: ["@homelab/media-curator"],
+  version: "2026.11.09.1",
+  reports: ["@lint/media-curator", "@lint/media-library-composition"],
+  upgrades: [{
+    toVersion: "2026.11.09.1",
+    description: "Bundle curator reports while preserving existing arguments",
+    upgradeAttributes: (attributes) => attributes,
+  }],
   globalArguments: GlobalArgsSchema,
   resources: {
     "scores": {

@@ -24,6 +24,12 @@ A single webhook POST with several embeds:
    `@lint/disk-monitor`.
 6. **Image updates** (optional) — count of updates available if you wired up
    `@lint/image-updates`.
+7. **TLS cert health** (optional) — NPM-managed cert expiry + public-host
+   probe results if you wire up `certHealthNpmSummary` and/or
+   `certHealthProbeSummary` from a cert-health model (e.g. an
+   `@homelab/cert-health`-shaped extension that emits `npm_summary` and
+   `probe_summary` with `{totalCount, okCount, warnCount, criticalCount,
+   expiredCount, errorCount?, worstExpiring[]}`).
 
 Top-N drop lists are also attached as CSV files for spreadsheet review.
 
@@ -57,10 +63,20 @@ latest data. A workflow snippet is the easiest way to read this:
     tvProtectedDrops: "${{ data.latest('@lint/tv-curator', 'protected_drops') }}"
     diskUsage: "${{ data.latest('@lint/disk-monitor', 'disk_usage') }}"
     imageUpdates: "${{ data.latest('@lint/image-updates', 'inventory') }}"
+    certHealthNpmSummary: "${{ data.latest('cert-health', 'npm_summary') }}"
+    certHealthProbeSummary: "${{ data.latest('cert-health', 'probe_summary') }}"
 ```
 
-The `diskUsage` and `imageUpdates` args are optional — pass `null` (or omit
-the wire) and those embeds are silently skipped.
+The `diskUsage`, `imageUpdates`, `certHealthNpmSummary`, and
+`certHealthProbeSummary` args are optional — pass `null` (or omit the wire)
+and those embeds are silently skipped.
+
+`diskUsage` also accepts a CEL list for multiple NAS boxes — one embed per
+host, and any non-`normal` storage pool (from `checkDsm`) is shown inline:
+
+```yaml
+    diskUsage: "${{ [data.latest('nas-1', 'disk_usage').attributes, data.latest('nas-2', 'disk_usage').attributes] }}"
+```
 
 ## Resources
 

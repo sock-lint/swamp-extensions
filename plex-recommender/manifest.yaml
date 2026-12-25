@@ -1,0 +1,19 @@
+manifestVersion: 1
+name: "@lint/plex-recommender"
+version: "2026.12.24.1"
+description: "Personalized Plex 'watch something new' recommender — reads a Plex Home user's all-time watched state (per-account viewCount/viewedLeafCount), builds a genre taste profile, ranks never-watched titles, and pins rotating age-appropriate collections to their home screen."
+repository: "https://github.com/sock-lint/swamp-extensions"
+paths:
+  base: manifest
+models:
+  - plex_recommender.ts
+additionalFiles:
+  - README.md
+  - LICENSE.txt
+labels:
+  - plex
+  - media
+  - recommendations
+  - collections
+  - homelab
+platforms: []

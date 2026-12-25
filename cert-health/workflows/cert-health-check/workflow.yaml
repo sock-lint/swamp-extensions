@@ -1,3 +1,4 @@
+id: 285d2f14-c6fb-4023-a96f-af44459bbf1f
 name: '@lint/cert-health-check'
 description: |
   TLS cert health audit:

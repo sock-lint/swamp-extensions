@@ -1,6 +1,6 @@
 manifestVersion: 1
 name: "@lint/discord-notifier"
-version: "2026.05.21.1"
+version: 2026.08.09.1
 description: "Opinionated weekly Discord report — composes embeds + CSV attachments from the @lint curator and ops models, posts via webhook."
 repository: "https://github.com/sock-lint/swamp-extensions"
 paths:
