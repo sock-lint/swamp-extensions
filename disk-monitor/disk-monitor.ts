@@ -1,16 +1,19 @@
 /**
- * `@lint/disk-monitor` — SSH-based filesystem free-space monitor.
+ * `@lint/disk-monitor` — filesystem free-space monitor for NAS boxes.
  *
- * Single method:
+ * Two methods, one per transport:
  *
  *   - `check` — ssh into the target host, run `df -P`, parse, and classify
  *     every mount as `ok`, `warn`, or `crit` against per-mount thresholds
  *     (with global defaults for unconfigured mounts). Emits a `disk_usage`
  *     resource with full per-mount detail plus `anyWarning` / `anyCritical`
  *     booleans for cheap downstream gating.
+ *   - `checkDsm` — same snapshot over the Synology DSM web API, for boxes
+ *     with SSH disabled. Additionally reports storage-pool health (status,
+ *     rebuild/reshape progress + ETA) in an optional `pools` field.
  *
- * Auth is SSH key — set up `authorized_keys` on the target host before
- * pointing this model at it.
+ * Auth: `check` uses an SSH key (set up `authorized_keys` on the target
+ * first); `checkDsm` uses a DSM account — wire `dsmPassword` from a vault.
  */
 import { z } from "npm:zod@4";
 
@@ -44,6 +47,18 @@ const GlobalArgsSchema = z.object({
     .describe("Usage % at which a volume is considered 'warning'"),
   criticalPercent: z.number().default(90)
     .describe("Usage % at which a volume is considered 'critical'"),
+  dsmPort: z.number().default(5001).describe(
+    "DSM HTTPS port, used by checkDsm",
+  ),
+  dsmUser: z.string().optional().describe(
+    "DSM account for checkDsm; defaults to sshUser",
+  ),
+  dsmPassword: z.string().optional().describe(
+    "DSM password for checkDsm — wire from a vault, required for checkDsm",
+  ),
+  skipTlsVerify: z.boolean().default(true).describe(
+    "curl -k for self-signed DSM certs",
+  ),
 });
 
 const VolumeUsageSchema = z.object({
@@ -55,12 +70,23 @@ const VolumeUsageSchema = z.object({
   status: z.enum(["ok", "warning", "critical"]),
 });
 
+const PoolStatusSchema = z.object({
+  id: z.string(),
+  status: z.string(),
+  percentDone: z.number().nullable(),
+  remainingSeconds: z.number().nullable(),
+});
+
 const DiskUsageSchema = z.object({
   checkedAt: z.iso.datetime(),
   host: z.string(),
   volumes: z.array(VolumeUsageSchema),
   anyWarning: z.boolean(),
   anyCritical: z.boolean(),
+  pools: z.array(PoolStatusSchema).optional()
+    .describe(
+      "Storage-pool health (checkDsm only): status is 'normal' when healthy, e.g. 'background_optimizing' during a reshape",
+    ),
 });
 
 function parseDfHumanLine(
@@ -83,6 +109,51 @@ function parseDfHumanLine(
   return { totalBytes, usedBytes, availBytes, usePercent };
 }
 
+/**
+ * POST to the DSM `entry.cgi` webapi via curl, form body on stdin so
+ * credentials never appear in argv. Throws on transport or API-level errors.
+ */
+async function dsmCall(
+  base: string,
+  skipTlsVerify: boolean,
+  form: Record<string, string>,
+  // deno-lint-ignore no-explicit-any
+): Promise<any> {
+  const args = [
+    "-sS",
+    "--max-time",
+    "30",
+    "--data",
+    "@-",
+    `${base}/webapi/entry.cgi`,
+  ];
+  if (skipTlsVerify) args.unshift("-k");
+  const cmd = new Deno.Command("curl", {
+    args,
+    stdin: "piped",
+    stdout: "piped",
+    stderr: "piped",
+  });
+  const proc = cmd.spawn();
+  const writer = proc.stdin.getWriter();
+  const body = new URLSearchParams(form).toString();
+  await writer.write(new TextEncoder().encode(body));
+  await writer.close();
+  const { code, stdout, stderr } = await proc.output();
+  if (code !== 0) {
+    throw new Error(`curl exit=${code}: ${new TextDecoder().decode(stderr)}`);
+  }
+  const parsed = JSON.parse(new TextDecoder().decode(stdout));
+  if (!parsed.success) {
+    throw new Error(
+      `DSM API error for ${form.api}.${form.method}: ${
+        JSON.stringify(parsed.error)
+      }`,
+    );
+  }
+  return parsed.data;
+}
+
 /** Swamp model definition for `@lint/disk-monitor`. */
 export const model: {
   type: string;
@@ -93,7 +164,7 @@ export const model: {
   methods: Record<string, unknown>;
 } = {
   type: "@lint/disk-monitor",
-  version: "2026.05.21.1",
+  version: "2026.08.09.1",
   reports: [] as string[],
   globalArguments: GlobalArgsSchema,
   resources: {
@@ -175,6 +246,113 @@ export const model: {
           anyCritical,
         });
         return { dataHandles: [handle] };
+      },
+    },
+    checkDsm: {
+      description:
+        "Query volume usage + pool health over the DSM web API — for boxes with SSH disabled",
+      arguments: z.object({}),
+      execute: async (_args: ExecuteArgs, context: ExecuteContext) => {
+        const {
+          sshHost,
+          sshUser,
+          warnPercent,
+          criticalPercent,
+          dsmPort,
+          skipTlsVerify,
+        } = context.globalArgs;
+        const dsmUser = context.globalArgs.dsmUser ?? sshUser;
+        const dsmPassword = context.globalArgs.dsmPassword;
+        if (!dsmPassword) {
+          throw new Error(
+            "checkDsm needs globalArgs.dsmPassword (wire it from a vault)",
+          );
+        }
+        const checkedAt = new Date().toISOString();
+        const base = `https://${sshHost}:${dsmPort}`;
+
+        const rawPaths = context.globalArgs.paths;
+        const wantPaths: string[] | null = Array.isArray(rawPaths)
+          ? rawPaths
+          : (typeof rawPaths === "string" && rawPaths.trim().startsWith("[")
+            ? JSON.parse(rawPaths)
+            : null); // null = every volume DSM reports
+
+        const auth = await dsmCall(base, skipTlsVerify, {
+          api: "SYNO.API.Auth",
+          version: "6",
+          method: "login",
+          account: dsmUser,
+          passwd: dsmPassword,
+          session: "DiskMonitor",
+          format: "sid",
+        });
+        try {
+          const info = await dsmCall(base, skipTlsVerify, {
+            api: "SYNO.Storage.CGI.Storage",
+            version: "1",
+            method: "load_info",
+            _sid: auth.sid,
+          });
+
+          const volumes: z.infer<typeof VolumeUsageSchema>[] = [];
+          for (const v of info.volumes ?? []) {
+            const path = v.vol_path ?? v.id;
+            if (wantPaths && !wantPaths.includes(path)) continue;
+            const totalBytes = Number(v.size?.total ?? 0);
+            const usedBytes = Number(v.size?.used ?? 0);
+            if (!totalBytes) continue;
+            const usePercent = Math.round((usedBytes / totalBytes) * 10000) /
+              100;
+            let status: "ok" | "warning" | "critical" = "ok";
+            if (usePercent >= criticalPercent) status = "critical";
+            else if (usePercent >= warnPercent) status = "warning";
+            volumes.push({
+              path,
+              totalBytes,
+              usedBytes,
+              availBytes: totalBytes - usedBytes,
+              usePercent,
+              status,
+            });
+          }
+
+          // deno-lint-ignore no-explicit-any
+          const pools = (info.storagePools ?? []).map((p: any) => ({
+            id: p.id ?? "?",
+            status: p.status ?? "unknown",
+            percentDone: p.progress?.percent != null &&
+                p.progress.percent !== "-1"
+              ? Number(p.progress.percent)
+              : null,
+            remainingSeconds: p.progress?.remaining_time ?? null,
+          }));
+
+          const anyWarning = volumes.some((v) => v.status === "warning");
+          const anyCritical = volumes.some((v) => v.status === "critical");
+
+          const handle = await context.writeResource(
+            "disk_usage",
+            "disk_usage",
+            {
+              checkedAt,
+              host: sshHost,
+              volumes,
+              anyWarning,
+              anyCritical,
+              pools,
+            },
+          );
+          return { dataHandles: [handle] };
+        } finally {
+          await dsmCall(base, skipTlsVerify, {
+            api: "SYNO.API.Auth",
+            version: "6",
+            method: "logout",
+            session: "DiskMonitor",
+            _sid: auth.sid,
+          }).catch(() => {});
+        }
       },
     },
   },

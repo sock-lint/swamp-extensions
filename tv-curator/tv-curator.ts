@@ -130,7 +130,7 @@ const ThresholdsSchema = z.object({
       "Disabled by default. 'Ended' is the natural state of most TV; not a curation signal.",
     ),
   protectionTagBonus: z.number().default(200),
-}).default({});
+}).prefault({});
 
 const GlobalArgsSchema = z.object({
   sonarrInventory: z.any().describe(
@@ -248,13 +248,25 @@ export const model: {
   type: string;
   version: string;
   reports: string[];
+  upgrades: Array<{
+    toVersion: string;
+    description: string;
+    upgradeAttributes: (
+      attributes: Record<string, unknown>,
+    ) => Record<string, unknown>;
+  }>;
   resources: Record<string, unknown>;
   globalArguments: unknown;
   methods: Record<string, unknown>;
 } = {
   type: "@lint/tv-curator",
-  version: "2026.05.22.1",
-  reports: ["@homelab/tv-curator"],
+  version: "2026.11.09.1",
+  reports: ["@lint/tv-curator", "@lint/tv-library-composition"],
+  upgrades: [{
+    toVersion: "2026.11.09.1",
+    description: "Bundle curator reports while preserving existing arguments",
+    upgradeAttributes: (attributes) => attributes,
+  }],
   globalArguments: GlobalArgsSchema,
   resources: {
     "scores": {

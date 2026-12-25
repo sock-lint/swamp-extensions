@@ -1,6 +1,6 @@
 manifestVersion: 1
 name: "@lint/plex"
-version: "2026.05.21.1"
+version: "2026.06.22.1"
 description: "Plex Media Server control-API wrapper — trigger library refreshes on demand and capture per-section outcomes."
 repository: "https://github.com/sock-lint/swamp-extensions"
 paths:

@@ -1,0 +1,7 @@
+# Swamp and agent files that running swamp in here would create
+.swamp/
+.swamp-sources.yaml
+.claude/
+.agents/
+/models/
+/vaults/

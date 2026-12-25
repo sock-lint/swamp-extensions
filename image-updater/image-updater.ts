@@ -146,6 +146,16 @@ async function pveSshExec(
   innerCmd: string,
   timeoutSec = 120,
 ): Promise<{ ok: boolean; stdout: string; stderr: string; exitCode: number }> {
+  // ssh hands this whole argument to the PVE node's login shell. Passing
+  // `pct exec ... -- sh -c "<innerCmd>"` directly lets the HOST shell expand
+  // `$(...)` and `$var` inside the double quotes *before* pct exec enters the
+  // LXC — and docker only exists inside the LXC, not on the PVE host. That made
+  // the health probe's `$(docker container inspect ...)` resolve to an empty
+  // string on the host, so every recreate was flagged `unhealthy_after`.
+  // Base64-encode the payload: the wrapper has no shell metacharacters for the
+  // host shell to touch, and the container's sh decodes + runs it with correct
+  // in-container expansion.
+  const b64 = btoa(innerCmd);
   const args = [
     "-o",
     "BatchMode=yes",
@@ -154,7 +164,9 @@ async function pveSshExec(
     "-i",
     identityFile,
     `${sshUser}@${nodeIp}`,
-    `pct exec ${vmid} -- sh -c ${JSON.stringify(innerCmd)}`,
+    `pct exec ${vmid} -- sh -c ${
+      JSON.stringify(`echo ${b64} | base64 -d | sh`)
+    }`,
   ];
   const cmd = new Deno.Command("ssh", {
     args,
@@ -180,7 +192,7 @@ export const model: {
   methods: Record<string, unknown>;
 } = {
   type: "@lint/image-updater",
-  version: "2026.05.21.1",
+  version: "2026.08.20.1",
   reports: ["@homelab/image-updater"],
   globalArguments: GlobalArgsSchema,
   resources: {
@@ -268,18 +280,42 @@ export const model: {
         const actions: z.infer<typeof UpdateActionSchema>[] = [];
         let updateAttempts = 0;
 
-        // deno-lint-ignore no-explicit-any
-        const candidates = inv.images.filter((i: any) =>
-          i.status === "update-available"
+        // Resolve each candidate's age BEFORE the cap loop, then process
+        // oldest-first. Without this the cap is an arbitrary prefix of
+        // discovery order: fast-moving images at the head of the inventory
+        // (LinuxServer rebuilds weekly) refill the slots every run, and
+        // anything past position `maxUpdatesPerRun` starves forever. Sorting
+        // by age turns the cap into a fair queue — every candidate eventually
+        // reaches the front. Tiebreak on key so equal ages stay deterministic.
+        interface Candidate {
+          // deno-lint-ignore no-explicit-any
+          cand: any;
+          key: string;
+          firstSeenAt: string;
+          ageDays: number;
+        }
+        const candidates: Candidate[] = inv.images
+          // deno-lint-ignore no-explicit-any
+          .filter((i: any) => i.status === "update-available")
+          // deno-lint-ignore no-explicit-any
+          .map((i: any): Candidate => {
+            const key = `${i.hostName}:${i.image}`;
+            const firstSeenAt = prevSeen.get(key) ?? ranAt;
+            return {
+              cand: i,
+              key,
+              firstSeenAt,
+              ageDays: Math.floor(
+                (nowMs - Date.parse(firstSeenAt)) / 86400000,
+              ),
+            };
+          });
+        candidates.sort((a, b) =>
+          b.ageDays - a.ageDays || a.key.localeCompare(b.key)
         );
 
-        for (const cand of candidates) {
-          const key = `${cand.hostName}:${cand.image}`;
-          const firstSeenAt = prevSeen.get(key) ?? ranAt;
+        for (const { cand, key, firstSeenAt, ageDays } of candidates) {
           newHistoryEntries.push({ key, firstSeenAt });
-          const ageDays = Math.floor(
-            (nowMs - Date.parse(firstSeenAt)) / 86400000,
-          );
 
           const base = {
             hostName: cand.hostName,

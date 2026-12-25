@@ -1,3 +1,4 @@
+id: 8cb659c3-b9e7-4cd0-bd17-94bbabebcbef
 name: '@lint/weekly-media-refresh'
 description: |
   Weekly movie-library keep/drop pipeline:
@@ -75,7 +76,8 @@ jobs:
           type: succeeded
     steps:
       - name: media-cleaner-apply
-        description: Run the cleaner. Flip `apply: true` after a bake period to actually delete cooled candidates.
+        description: >-
+          Run the cleaner. Flip `apply: true` after a bake period to actually delete cooled candidates.
         task:
           type: model_method
           modelIdOrName: media-cleaner

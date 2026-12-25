@@ -1,7 +1,7 @@
 manifestVersion: 1
 name: "@lint/docker-host"
-version: "2026.05.21.1"
-description: "Docker container discovery across a Proxmox cluster — SSHes to each PVE node, runs `pct exec <vmid> docker ps` on every docker-tagged LXC."
+version: "2026.08.09.1"
+description: "Docker container discovery + autoheal across a Proxmox cluster — SSHes to each PVE node, runs `pct exec <vmid> docker ps` on every docker-tagged LXC; the autoheal method restarts unhealthy containers within deny-list/cooldown/cap guardrails."
 repository: "https://github.com/sock-lint/swamp-extensions"
 paths:
   base: manifest

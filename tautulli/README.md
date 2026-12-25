@@ -9,10 +9,16 @@ library?" into "what have I actually watched?" Two methods:
   watched / never-watched aggregates).
 - **`syncShows`** — per-series aggregated play counts for show sections;
   writes a `show_history` resource.
+- **`syncUserHistory`** — one user's per-title history (`get_history` filtered
+  by `userId`), collapsed to play counts. Episodes fold into their series via
+  `grandparent_rating_key`, so a binged show counts as a single title. Writes a
+  `user_history` resource (watched rating-keys + per-title plays + the user's
+  most-rewatched titles) — the "already seen" exclusion set and taste signal a
+  per-user recommender needs.
 
-Both methods auto-detect Plex sections by `section_type` unless you pin the
-list with `movieSectionIds` / `showSectionIds`, and paginate Tautulli's
-`get_library_media_info` in batches of 1000.
+The `sync`/`syncShows` methods auto-detect Plex sections by `section_type`
+unless you pin the list with `movieSectionIds` / `showSectionIds`, and paginate
+Tautulli's `get_library_media_info` in batches of 1000.
 
 Auth uses Tautulli's standard `apikey` query parameter — find it in
 **Settings → Web Interface → API**.

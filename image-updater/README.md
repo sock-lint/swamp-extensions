@@ -16,8 +16,16 @@ Single method:
   the deny list, skip anything where the same image was last updated within
   `coolingDays`, take up to `maxPerRun` candidates, then for each: ssh to the
   PVE node, `pct exec <vmid> -- docker compose pull && docker compose up -d`
-  for the relevant compose project. Emits an `update_log` resource with full
-  per-container outcome.
+  for the relevant Compose service. The `update_log` records the outcome for
+  each candidate image on each host.
+
+## Verify services that share an image
+
+The updater recreates only the first container listed for each candidate image
+on a host. Other services using that tag can keep running the previous image,
+for example two instances of the same app in one Compose stack. After an update,
+compare each running container’s image ID with the image ID the tag points to on
+that host, and recreate any service that is still on the old one.
 
 ## Install
 
@@ -67,7 +75,7 @@ re-applying.
 
 | Resource     | Lifetime | Description                                                |
 | ------------ | -------- | ---------------------------------------------------------- |
-| `update_log` | infinite | Per-container outcome: applied/skipped/failed + reason.    |
+| `update_log` | infinite | Outcome and reason for each candidate image on each host.  |
 
 ## Auth
 

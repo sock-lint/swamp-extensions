@@ -11,6 +11,16 @@ entries that no longer exist.
   section of type `movie` or `show`. Records per-section HTTP status in a
   `refresh_result` resource so you can verify which scans were accepted.
 
+- **`selfUpdate`** — keeps an apt-managed (`.deb`) Plex install patched. SSHes to
+  the Proxmox node hosting the Plex LXC, reads `apt-cache policy plexmediaserver`
+  (apt is authoritative — the in-app updater reports `canInstall=0` for package
+  installs), and `apt-get install`s the candidate. Two guardrails: a
+  **cooling period** (`coolingDays`, default 3) so point-release regressions
+  surface before you take them, and a hard **active-stream gate** — it refuses to
+  apply while anything is playing, *or* if it can't read `/status/sessions` at
+  all. `apply` defaults to `false` (dry-run → `would_update`). Writes a
+  `self_update_log` per run and a `self_update_history` cooling ledger.
+
 Plex has no API-key concept — auth is the standard `X-Plex-Token` query
 parameter. Find a token using the
 [Plex docs](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/).
@@ -79,11 +89,37 @@ jobs:
       method: refreshLibraries
 ```
 
+## Keep an apt-managed Plex patched
+
+`selfUpdate` targets a Plex install running as a `.deb` inside an LXC. Point it at
+the Proxmox node + VMID; it reaches the LXC via `ssh … pct exec`:
+
+```bash
+swamp model method run home selfUpdate --input apply=false   # dry-run: would_update?
+swamp model method run home selfUpdate --input apply=true     # apply if cooled + 0 streams
+```
+
+Extra global-args (all optional; only `selfUpdate` reads them):
+
+```bash
+  --global-arg pveNodeIp=192.0.2.32 \
+  --global-arg lxcVmid=101 \
+  --global-arg coolingDays=3 \
+  --global-arg sshUser=root \
+  --global-arg identityFile=/root/.ssh/id_ed25519 \
+  --global-arg "previousUpdateHistory={{ data.latest('home', 'self_update_history').attributes }}"
+```
+
+Wire `previousUpdateHistory` only after the first run has created the ledger
+(otherwise the CEL `data.latest()` errors on missing data).
+
 ## Resources
 
-| Resource         | Lifetime | Description                                                    |
-| ---------------- | -------- | -------------------------------------------------------------- |
-| `refresh_result` | infinite | Per-section refresh outcomes (sectionId, httpStatus, ok flag). |
+| Resource              | Lifetime | Description                                                    |
+| --------------------- | -------- | -------------------------------------------------------------- |
+| `refresh_result`      | infinite | Per-section refresh outcomes (sectionId, httpStatus, ok flag). |
+| `self_update_log`     | infinite | Per-run `selfUpdate` outcome (decision, versions, streams).    |
+| `self_update_history` | infinite | Cooling-period ledger (pending version + first-seen time).     |
 
 ## Compatibility
 
